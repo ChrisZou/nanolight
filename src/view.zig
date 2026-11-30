@@ -331,18 +331,13 @@ pub const Nanolight = struct {
         // ⌘,: Settings, as on the Mac. The comma never reaches the field.
         if (c.shortcut(.{ .key = ',', .cmd = true })) return s.openSettings();
         const words = std.mem.trim(u8, s.query.text(), " \t\r\n");
-        if (s.host) |h| if (h.terminal_ai) |launch| {
-            if (c.shortcut(.{ .key = S.enter, .cmd = true })) {
-                c.input.key = null;
-                c.input.ops = &.{};
-                const prompt = @import("ai.zig").take(words) orelse words;
-                if (prompt.len > 0 and launch(h.ctx, prompt)) {
-                    s.query.clear();
-                    h.hide(h.ctx);
-                }
-                return;
-            }
-        };
+        // ⌘↩: Codex answers in the launcher, whichever row is selected.
+        if (c.shortcut(.{ .key = S.enter, .cmd = true })) {
+            c.input.key = null;
+            c.input.ops = &.{};
+            for (s.res.rows[0..s.res.n]) |r| if (r.kind == .ai_ask) break s.askInline();
+            return;
+        }
         // AppKit may deliver Shift+Return as a text editing command.
         const search_key = c.shortcut(.{ .key = S.enter, .shift = true });
         const enter = c.input.key == .enter or for (c.input.ops) |op| {
@@ -888,15 +883,14 @@ pub const Nanolight = struct {
             .pic => s.go(s.pics.get(r.pic).slice()),
             .file => s.go(s.files.get(r.file).slice()),
             .ai_ask => {
-                if (s.ai_status == .waiting or s.ai_question_len == 0) return;
-                if (s.host) |host| {
-                    const ask = host.ai orelse return;
-                    s.ai_status = .waiting;
-                    s.ai_text = "";
-                    s.ai_gen +%= 1;
-                    s.built = 1;
-                    s.res.buildAi(false);
-                    ask(host.ctx, s.ai_question[0..s.ai_question_len]);
+                // On macOS, Return hands the question to Codex in Warp.
+                const h = s.host orelse return;
+                const launch = h.terminal_ai orelse return s.askInline();
+                const words = std.mem.trim(u8, s.query.text(), " \t\r\n");
+                const prompt = @import("ai.zig").take(words) orelse words;
+                if (prompt.len > 0 and launch(h.ctx, prompt)) {
+                    s.query.clear();
+                    h.hide(h.ctx);
                 }
             },
             .ai_answer => {
@@ -914,6 +908,19 @@ pub const Nanolight = struct {
                 s.search(s.query.text(), !s.searches_out);
             },
         }
+    }
+
+    /// Codex's answer to the question, shown in the launcher.
+    fn askInline(s: *Nanolight) void {
+        if (s.ai_status == .waiting or s.ai_question_len == 0) return;
+        const host = s.host orelse return;
+        const ask = host.ai orelse return;
+        s.ai_status = .waiting;
+        s.ai_text = "";
+        s.ai_gen +%= 1;
+        s.built = 1;
+        s.res.buildAi(false);
+        ask(host.ctx, s.ai_question[0..s.ai_question_len]);
     }
 
     /// Picemon's hits for `needle`, if those are still the words asked for.

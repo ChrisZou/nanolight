@@ -55,6 +55,8 @@ pub const Probe = struct {
     opened_len: usize = 0,
     hidden: bool = false,
     warp_accepted: bool = false,
+    asked: usize = 0,
+    launched: usize = 0,
 
     fn open(ctx: *anyopaque, target: []const u8) void {
         const p: *Probe = @ptrCast(@alignCast(ctx));
@@ -69,6 +71,17 @@ pub const Probe = struct {
         const p: *Probe = @ptrCast(@alignCast(ctx));
         open(ctx, task);
         return p.warp_accepted;
+    }
+    fn ask(ctx: *anyopaque, question: []const u8) void {
+        const p: *Probe = @ptrCast(@alignCast(ctx));
+        p.asked += 1;
+        open(ctx, question);
+    }
+    fn terminal(ctx: *anyopaque, question: []const u8) bool {
+        const p: *Probe = @ptrCast(@alignCast(ctx));
+        p.launched += 1;
+        open(ctx, question);
+        return true;
     }
 };
 
@@ -255,6 +268,42 @@ test "a busy Warp handoff keeps the task available for retry" {
     s.activate(&t.ctx);
     try std.testing.expectEqualStrings("", s.query.text());
     try std.testing.expect(probe.hidden);
+}
+
+test "Return opens Codex in Warp; Cmd+Return answers in the launcher" {
+    const gpa = std.testing.allocator;
+    var ix: Index = .init(gpa);
+    defer ix.deinit();
+    var probe: Probe = .{};
+    var s: view.Nanolight = .{ .index = &ix };
+    defer s.query.deinit();
+    s.host = .{ .ctx = &probe, .open = Probe.open, .hide = Probe.hide, .ai = Probe.ask, .terminal_ai = Probe.terminal };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, view.Nanolight.view), .{ .width = view.width, .height = 480 });
+    defer t.deinit();
+
+    s.query.set("why is the sky blue");
+    s.rebuild();
+    t.settle(1);
+    try std.testing.expectEqual(results.Kind.ai_ask, s.res.rows[0].kind);
+    try std.testing.expect(t.shortcut(.{ .key = ui.Shortcut.enter, .cmd = true }));
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), probe.asked);
+    try std.testing.expectEqual(@as(usize, 0), probe.launched);
+    try std.testing.expectEqualStrings("why is the sky blue", probe.opened[0..probe.opened_len]);
+    try std.testing.expect(!probe.hidden);
+
+    s.ai_status = .ready;
+    s.query.set("ai what time is it");
+    s.rebuild();
+    t.settle(1);
+    try std.testing.expectEqual(results.Kind.ai_ask, s.res.rows[0].kind);
+    press(&t, &.{.{ .command = .insert_newline }});
+    try std.testing.expectEqual(@as(usize, 1), probe.launched);
+    try std.testing.expectEqual(@as(usize, 1), probe.asked);
+    try std.testing.expectEqualStrings("what time is it", probe.opened[0..probe.opened_len]);
+    try std.testing.expect(probe.hidden);
+    try std.testing.expectEqualStrings("", s.query.text());
 }
 
 test "the panel finds, moves, answers and hands off" {
