@@ -113,13 +113,15 @@ pub const Live = struct {
     /// Raycast script commands, run by Nanolight itself (script_run.zig).
     scripts: @import("script_run.zig").Runner = undefined,
     env: ?*const std.process.Environ.Map = null,
+    /// Images attached to the query for Ask Codex.
+    images: @import("attach.zig").Attachments = undefined,
     /// The next `hide` is skipped: a command just took the panel.
     keep_open: bool = false,
 
     fn host(l: *Live) view.Host {
         const bind = @import("settings_bind.zig");
         bind.box.ctx = l;
-        return .{ .ctx = l, .open = open, .hide = hide, .resize = resize, .suggest = ask, .preview = if (mac) showPage else null, .settings = &bind.box, .pic = picSearch, .file = fileSearch, .ai = aiAsk, .prepare_ai = if (mac) prepareAi else null, .terminal_ai = if (mac) terminalAi else null, .recenter = recenter, .restart = restartSelf, .quit = quitSelf, .pm = pmSend, .warp = warpRun };
+        return .{ .ctx = l, .open = open, .hide = hide, .resize = resize, .suggest = ask, .preview = if (mac) showPage else null, .settings = &bind.box, .pic = picSearch, .file = fileSearch, .ai = aiAsk, .prepare_ai = if (mac) prepareAi else null, .terminal_ai = if (mac) terminalAi else null, .paste_image = if (mac) pasteImage else null, .recenter = recenter, .restart = restartSelf, .quit = quitSelf, .pm = pmSend, .warp = warpRun };
     }
 
     fn open(ctx: *anyopaque, target: []const u8) void {
@@ -346,9 +348,14 @@ pub const Live = struct {
         if (l.window) |w| w.redraw();
     }
 
-    fn terminalAi(ctx: *anyopaque, question: []const u8) bool {
+    fn pasteImage(ctx: *anyopaque, into: *@import("attach.zig").Attachments) bool {
+        _ = ctx;
+        return if (mac) @import("attach_mac.zig").paste(into) else false;
+    }
+
+    fn terminalAi(ctx: *anyopaque, question: []const u8, images: []const []const u8) bool {
         const l: *Live = @ptrCast(@alignCast(ctx));
-        @import("warp.zig").openCodex(l.app.gpa, l.app.io, l.home, question) catch |err| {
+        @import("warp.zig").openCodex(l.app.gpa, l.app.io, l.home, question, images) catch |err| {
             l.s.note = switch (err) {
                 error.CodexNotFound => "Codex not found",
                 error.WarpNotFound => "Warp not found",
@@ -364,13 +371,13 @@ pub const Live = struct {
         l.inline_codex.warm();
     }
 
-    fn aiAsk(ctx: *anyopaque, question: []const u8) void {
+    fn aiAsk(ctx: *anyopaque, question: []const u8, images: []const []const u8) void {
         const l: *Live = @ptrCast(@alignCast(ctx));
-        if (mac) if (l.inline_codex.ask(question, l.s.ai_gen)) return;
-        l.aiAskExec(question);
+        if (mac) if (l.inline_codex.ask(question, images, l.s.ai_gen)) return;
+        l.aiAskExec(question, images);
     }
 
-    pub fn aiAskExec(l: *Live, question: []const u8) void {
+    pub fn aiAskExec(l: *Live, question: []const u8, images: []const []const u8) void {
         if (l.ai_job != null) return;
         const job = l.app.gpa.create(AiJob) catch {
             l.s.aiDone(l.s.ai_gen, false, "Couldn't start Codex");
@@ -378,6 +385,12 @@ pub const Live = struct {
         };
         job.* = .{ .live = l, .gen = l.s.ai_gen, .qlen = @min(question.len, job.question.len) };
         @memcpy(job.question[0..job.qlen], question[0..job.qlen]);
+        for (images[0..@min(images.len, job.images.len)]) |p| {
+            if (p.len > job.images[0].len) continue;
+            @memcpy(job.images[job.image_n][0..p.len], p);
+            job.image_lens[job.image_n] = p.len;
+            job.image_n += 1;
+        }
         l.ai_job = job;
         const thread = std.Thread.spawn(.{}, aiWorker, .{job}) catch {
             l.ai_job = null;
@@ -615,6 +628,7 @@ pub const Live = struct {
             return;
         }
         if (l.window) |w| w.hide();
+        l.s.clearImages();
     }
 
     /// The window (or the Mac's glass under the panel) to its height.
@@ -883,6 +897,9 @@ const AiJob = struct {
     gen: u32,
     question: [@import("ai.zig").max_question]u8 = undefined,
     qlen: usize = 0,
+    images: [@import("attach.zig").max][1024]u8 = undefined,
+    image_lens: [@import("attach.zig").max]usize = @splat(0),
+    image_n: usize = 0,
     turn: @import("ai.zig").TurnAnswer = .{},
     answer: [@import("ai.zig").max_answer]u8 = undefined,
     alen: usize = 0,
@@ -907,7 +924,9 @@ fn aiWorker(job: *AiJob) void {
         job.done.store(true, .release);
         return;
     }
-    const text_ans = ai.run(job.live.app.io, codex, job.question[0..job.qlen], temp.outPath(), &job.answer, &job.turn) catch |e| {
+    var images: [@import("attach.zig").max][]const u8 = undefined;
+    for (0..job.image_n) |i| images[i] = job.images[i][0..job.image_lens[i]];
+    const text_ans = ai.run(job.live.app.io, codex, job.question[0..job.qlen], images[0..job.image_n], temp.outPath(), &job.answer, &job.turn) catch |e| {
         const msg: []const u8 = switch (e) {
             error.BadQuestion => "Empty question",
             error.TempFile => "Couldn't create temp file",
@@ -1032,6 +1051,12 @@ pub fn main(init: std.process.Init) !void {
         app.gpa.destroy(job);
     };
     defer if (mac) live.inline_codex.stop();
+    const images_dir = try std.fmt.allocPrint(init.gpa, "{s}/nanolight-images", .{std.mem.trimEnd(u8, init.environ_map.get("TMPDIR") orelse "/tmp", "/")});
+    defer init.gpa.free(images_dir);
+    live.images = .{ .gpa = init.gpa, .io = init.io, .dir = if (mac) images_dir else "" };
+    defer live.images.deinit();
+    live.images.sweep();
+    s.images = &live.images;
     defer live.paste_target.deinit();
     defer s.clip.query.deinit();
     s.clip.store = &clips.store;

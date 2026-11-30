@@ -128,8 +128,9 @@ fn openTab(arena: std.mem.Allocator, io: std.Io, app: []const u8, url: []const u
 
 /// Run the interactive CLI in a stable Warp terminal tab. Warp sees only the generated
 /// script name in its command template; the prompt is a single literal argv.
-pub fn openCodex(gpa: std.mem.Allocator, io: std.Io, home: []const u8, question: []const u8) !void {
-    if (question.len == 0 or std.mem.indexOfScalar(u8, question, 0) != null) return error.BadTask;
+pub fn openCodex(gpa: std.mem.Allocator, io: std.Io, home: []const u8, question: []const u8, images: []const []const u8) !void {
+    if ((question.len == 0 and images.len == 0) or std.mem.indexOfScalar(u8, question, 0) != null) return error.BadTask;
+    for (images) |p| if (p.len == 0 or std.mem.indexOfScalar(u8, p, 0) != null) return error.BadTask;
     std.Io.Dir.accessAbsolute(io, stable.executable, .{}) catch return error.WarpNotFound;
     var codex_buf: [512]u8 = undefined;
     const codex = @import("ai.zig").findCodex(io, &codex_buf, home);
@@ -153,9 +154,7 @@ pub fn openCodex(gpa: std.mem.Allocator, io: std.Io, home: []const u8, question:
     try script.writer.writeAll("/bin/rm -f -- \"$0\" ");
     try shellArg(&script.writer, config_path);
     try script.writer.writeAll("\nexec ");
-    try shellArg(&script.writer, codex);
-    try script.writer.writeAll(" -- ");
-    try shellArg(&script.writer, question);
+    try codexCommand(&script.writer, codex, question, images);
     try script.writer.writeByte('\n');
 
     var config_text: std.Io.Writer.Allocating = .init(arena);
@@ -169,6 +168,28 @@ pub fn openCodex(gpa: std.mem.Allocator, io: std.Io, home: []const u8, question:
     errdefer cwd.deleteFile(io, config_path) catch {};
     const url = try std.fmt.allocPrint(arena, "warp://tab_config/{s}", .{name});
     try openTab(arena, io, stable.app, url);
+}
+
+/// `codex -i <image>… -- <question>`, every value a literal argument.
+fn codexCommand(w: *std.Io.Writer, codex: []const u8, question: []const u8, images: []const []const u8) !void {
+    try shellArg(w, codex);
+    for (images) |p| {
+        try w.writeAll(" -i ");
+        try shellArg(w, p);
+    }
+    if (question.len == 0) return;
+    try w.writeAll(" -- ");
+    try shellArg(w, question);
+}
+
+test "images are attached as literal paths before the question" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try codexCommand(&out.writer, "/bin/codex", "what's this?", &.{ "/tmp/a b.png", "/tmp/$(x).png" });
+    try std.testing.expectEqualStrings("'/bin/codex' -i '/tmp/a b.png' -i '/tmp/$(x).png' -- 'what'\\''s this?'", out.written());
+    out.clearRetainingCapacity();
+    try codexCommand(&out.writer, "/bin/codex", "", &.{"/tmp/a.png"});
+    try std.testing.expectEqualStrings("'/bin/codex' -i '/tmp/a.png'", out.written());
 }
 
 fn shellArg(w: *std.Io.Writer, arg: []const u8) !void {

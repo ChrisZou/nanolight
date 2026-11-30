@@ -80,13 +80,18 @@ pub fn findCodex(io: std.Io, buf: []u8, home: []const u8) []const u8 {
     return "";
 }
 
+pub const max_argv = 13 + 2 * @import("attach.zig").max;
+
+/// Each image is `-i <path>`, before the `--` that ends the options.
 pub fn buildArgv(
-    argv: *[13][]const u8,
+    argv: *[max_argv][]const u8,
     codex: []const u8,
     out_path: []const u8,
     question: []const u8,
+    images: []const []const u8,
 ) []const []const u8 {
-    argv.* = .{
+    const n: usize = @min(images.len, @import("attach.zig").max);
+    argv[0..11].* = .{
         codex,
         "exec",
         "--ephemeral",
@@ -98,10 +103,14 @@ pub fn buildArgv(
         "-o",
         out_path,
         "--json",
-        "--",
-        question,
     };
-    return argv;
+    for (images[0..n], 0..) |path, i| {
+        argv[11 + 2 * i] = "-i";
+        argv[12 + 2 * i] = path;
+    }
+    argv[11 + 2 * n] = "--";
+    argv[12 + 2 * n] = question;
+    return argv[0 .. 13 + 2 * n];
 }
 
 /// The worker publishes one immutable answer once Codex confirms the turn.
@@ -163,13 +172,14 @@ pub fn run(
     io: std.Io,
     codex: []const u8,
     question: []const u8,
+    images: []const []const u8,
     out_path: []const u8,
     answer_buf: []u8,
     turn: *TurnAnswer,
 ) ![]const u8 {
     if (codex.len == 0 or question.len == 0 or question.len > max_question) return error.BadQuestion;
-    var argv_store: [13][]const u8 = undefined;
-    const argv = buildArgv(&argv_store, codex, out_path, question);
+    var argv_store: [max_argv][]const u8 = undefined;
+    const argv = buildArgv(&argv_store, codex, out_path, question, images);
 
     {
         var f = std.Io.Dir.createFileAbsolute(io, out_path, .{}) catch return error.TempFile;
@@ -246,8 +256,9 @@ test "temp paths are unique-shaped" {
 }
 
 test "argv is a non-interactive exec" {
-    var store: [13][]const u8 = undefined;
-    const argv = buildArgv(&store, "/opt/homebrew/bin/codex", "/tmp/out.txt", "ping");
+    var store: [max_argv][]const u8 = undefined;
+    const argv = buildArgv(&store, "/opt/homebrew/bin/codex", "/tmp/out.txt", "ping", &.{});
+    try std.testing.expectEqual(@as(usize, 13), argv.len);
     try std.testing.expectEqualStrings("exec", argv[1]);
     try std.testing.expectEqualStrings("--ephemeral", argv[2]);
     try std.testing.expectEqualStrings("-o", argv[8]);
@@ -255,6 +266,14 @@ test "argv is a non-interactive exec" {
     try std.testing.expectEqualStrings("--json", argv[10]);
     try std.testing.expectEqualStrings("--", argv[11]);
     try std.testing.expectEqualStrings("ping", argv[12]);
+}
+
+test "images go before the end of the options" {
+    var store: [max_argv][]const u8 = undefined;
+    const argv = buildArgv(&store, "codex", "/tmp/out.txt", "-i what", &.{ "/tmp/a b.png", "/tmp/c.png" });
+    const tail = [_][]const u8{ "-i", "/tmp/a b.png", "-i", "/tmp/c.png", "--", "-i what" };
+    try std.testing.expectEqual(@as(usize, 17), argv.len);
+    for (tail, argv[11..]) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
 test "publish only the completed turn and never overwrite the published answer" {

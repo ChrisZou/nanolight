@@ -36,9 +36,13 @@ pub const Host = struct {
     file: ?*const fn (ctx: *anyopaque, query: []const u8) void = null,
     /// Prepare an empty session when the default action becomes an AI question.
     prepare_ai: ?*const fn (ctx: *anyopaque) void = null,
-    /// Submit a Codex question; the answer lands in `Nanolight.aiDone`.
-    ai: ?*const fn (ctx: *anyopaque, question: []const u8) void = null,
-    terminal_ai: ?*const fn (ctx: *anyopaque, question: []const u8) bool = null,
+    /// Submit a Codex question (and images); the answer lands in `Nanolight.aiDone`.
+    ai: ?*const fn (ctx: *anyopaque, question: []const u8, images: []const []const u8) void = null,
+    /// Open the question (and images) in an interactive Codex session.
+    terminal_ai: ?*const fn (ctx: *anyopaque, question: []const u8, images: []const []const u8) bool = null,
+    /// ⌘V: attach the clipboard's images; false when it holds none (the
+    /// field pastes its text).
+    paste_image: ?*const fn (ctx: *anyopaque, into: *attach.Attachments) bool = null,
     /// Puts the panel back where it first opened (a double click on its
     /// background), forgetting where it was dragged.
     recenter: ?*const fn (ctx: *anyopaque) void = null,
@@ -56,6 +60,8 @@ pub const Host = struct {
 };
 
 pub const width: f32 = 680;
+const attach = @import("attach.zig");
+const thumb_side: f32 = 30;
 
 /// The app's icon (icon.png, made smaller), for the panel and the film.
 pub const icon_png = @embedFile("icon-256.png");
@@ -161,6 +167,8 @@ pub const Nanolight = struct {
     /// Body for the current `pm ` / `af ` row.
     pm_body: [@import("pm.zig").max_body]u8 = undefined,
     pm_body_len: usize = 0,
+    /// Images for Ask Codex, pasted or dropped (kept by the host).
+    images: ?*attach.Attachments = null,
     /// Settings, drawn in the panel in place of the rows.
     settings_ui: settings_view.Settings = .{},
     ext: ?*@import("raycast_view.zig").Ext = null,
@@ -168,6 +176,7 @@ pub const Nanolight = struct {
     /// Called as it is shown: the query selected, the keys its own.
     pub fn reveal(s: *Nanolight) void {
         s.back();
+        s.clearImages();
         s.settings_ui.hide();
         s.shown +%= 1;
         // Suggestions follow what was opened since.
@@ -245,6 +254,7 @@ pub const Nanolight = struct {
             return;
         }
 
+        s.takeDrop(c, shell.index);
         // Rows before keys so Enter / ⌘1… open the right item — and so
         // openClipboard can run before any main chrome is drawn this frame.
         s.rebuild();
@@ -330,6 +340,24 @@ pub const Nanolight = struct {
         }
         // ⌘,: Settings, as on the Mac. The comma never reaches the field.
         if (c.shortcut(.{ .key = ',', .cmd = true })) return s.openSettings();
+        if (s.images) |a| {
+            // ⌘V of an image attaches it; text still goes to the field.
+            if (offered(c, .{ .key = 'v', .cmd = true })) if (s.host) |h| if (h.paste_image) |paste| {
+                if (paste(h.ctx, a)) {
+                    _ = c.shortcut(.{ .key = 'v', .cmd = true });
+                    s.imagesChanged();
+                    return;
+                }
+            };
+            // Backspace in an empty field takes the last image.
+            if (a.n > 0 and s.query.text().len == 0 and backspaced(c)) {
+                c.input.key = null;
+                c.input.ops = &.{};
+                a.removeLast();
+                s.imagesChanged();
+                return;
+            }
+        }
         const words = std.mem.trim(u8, s.query.text(), " \t\r\n");
         // ⌘↩: Codex answers in the launcher, whichever row is selected.
         if (c.shortcut(.{ .key = S.enter, .cmd = true })) {
@@ -373,7 +401,10 @@ pub const Nanolight = struct {
             s.activate(c);
         };
         if (c.shortcut(.{ .key = S.escape })) {
-            if (s.query.text().len > 0) s.query.clear() else if (s.host) |h| h.hide(h.ctx);
+            if (s.query.text().len > 0 or s.imageCount() > 0) {
+                s.query.clear();
+                s.clearImages();
+            } else if (s.host) |h| h.hide(h.ctx);
         }
     }
 
@@ -391,6 +422,7 @@ pub const Nanolight = struct {
             .placeholder_color = p.sub.alpha(0.75),
             .color = p.text,
         });
+        if (s.images) |a| if (a.n > 0) s.thumbs(c, p, a);
         return r.submitted;
     }
 
@@ -514,8 +546,9 @@ pub const Nanolight = struct {
         // or answered (same as the `ai ` / `ask ` prefix).
         {
             const question = std.mem.trim(u8, q, " \t");
+            const imaged = s.imageCount() > 0;
             // Nothing typed: the field alone, never the last answer.
-            if (question.len == 0) {
+            if (question.len == 0 and !imaged) {
                 s.ai_question_len = 0;
                 if (s.ai_status != .waiting) {
                     s.ai_status = .ready;
@@ -538,6 +571,12 @@ pub const Nanolight = struct {
             } else if (s.ai_status == .waiting or s.ai_status == .done or s.ai_status == .failed) {
                 const show_answer = s.ai_status == .done or s.ai_status == .failed;
                 s.res.buildAi(show_answer);
+                s.sel = 0;
+                return;
+            }
+            // Images are for Codex: its row alone.
+            if (imaged) {
+                s.res.buildAi(false);
                 s.sel = 0;
                 return;
             }
@@ -675,6 +714,8 @@ pub const Nanolight = struct {
             .ai_ask => {
                 if (s.ai_status == .waiting) {
                     ui.text(c, "Thinking…", .{ .size = 13.5, .weight = .medium, .color = p.text });
+                } else if (s.ai_question_len == 0 and s.imageCount() > 0) {
+                    ui.text(c, "Ask Codex", .{ .size = 13.5, .weight = .medium, .color = p.text });
                 } else if (s.ai_question_len == 0) {
                     ui.text(c, "Type a question", .{ .size = 13.5, .weight = .medium, .color = p.sub });
                 } else {
@@ -888,7 +929,10 @@ pub const Nanolight = struct {
                 const launch = h.terminal_ai orelse return s.askInline();
                 const words = std.mem.trim(u8, s.query.text(), " \t\r\n");
                 const prompt = @import("ai.zig").take(words) orelse words;
-                if (prompt.len > 0 and launch(h.ctx, prompt)) {
+                var buf: [attach.max][]const u8 = undefined;
+                const images = if (s.images) |a| a.paths(&buf) else &.{};
+                if ((prompt.len > 0 or images.len > 0) and launch(h.ctx, prompt, images)) {
+                    if (s.images) |a| a.handOff();
                     s.query.clear();
                     h.hide(h.ctx);
                 }
@@ -912,7 +956,7 @@ pub const Nanolight = struct {
 
     /// Codex's answer to the question, shown in the launcher.
     fn askInline(s: *Nanolight) void {
-        if (s.ai_status == .waiting or s.ai_question_len == 0) return;
+        if (s.ai_status == .waiting or (s.ai_question_len == 0 and s.imageCount() == 0)) return;
         const host = s.host orelse return;
         const ask = host.ai orelse return;
         s.ai_status = .waiting;
@@ -920,7 +964,73 @@ pub const Nanolight = struct {
         s.ai_gen +%= 1;
         s.built = 1;
         s.res.buildAi(false);
-        ask(host.ctx, s.ai_question[0..s.ai_question_len]);
+        var buf: [attach.max][]const u8 = undefined;
+        const images = if (s.images) |a| a.paths(&buf) else &.{};
+        ask(host.ctx, s.ai_question[0..s.ai_question_len], images);
+        // Codex reads them now: shown with the answer, but never deleted under it.
+        if (s.images) |a| a.keepFiles();
+    }
+
+    fn imageCount(s: *const Nanolight) usize {
+        return if (s.images) |a| a.n else 0;
+    }
+
+    /// The rows again for the images now attached, without a stale answer.
+    fn imagesChanged(s: *Nanolight) void {
+        s.built = 1;
+        if (s.ai_status != .waiting) {
+            s.ai_status = .ready;
+            s.ai_text = "";
+        }
+    }
+
+    pub fn clearImages(s: *Nanolight) void {
+        const a = s.images orelse return;
+        if (a.n == 0) return;
+        a.clear();
+        s.imagesChanged();
+    }
+
+    /// Dropped image files join the query's images.
+    fn takeDrop(s: *Nanolight, c: *ui.Context, index: u32) void {
+        const a = s.images orelse return;
+        c.acceptDrop(index);
+        const d = c.dropAt(index) orelse return;
+        var took = false;
+        for (d.urls) |u| {
+            var buf: [1024]u8 = undefined;
+            if (attach.filePath(&buf, u)) |path| took = a.addFile(path) or took;
+        }
+        if (took) s.imagesChanged();
+    }
+
+    /// The images, small and square, after the words; × on one removes it.
+    fn thumbs(s: *Nanolight, c: *ui.Context, p: Palette, a: *attach.Attachments) void {
+        const strip = ui.div(c).row().gap(6).itemsCenter();
+        defer strip.end();
+        var remove: ?usize = null;
+        for (a.slice(), 0..) |*im, i| {
+            const name = c.print("attached-{d}", .{im.id});
+            ui.key(c, name);
+            const box = ui.div(c).size(thumb_side, thumb_side).rounded(7).clip().center().bg(p.hair).control();
+            defer box.end();
+            const info = c.text.images.info(@TypeOf(c.text.images).key(name), im.bytes);
+            // Filled, not fitted: the short side spans the square.
+            const w: f32 = if (info) |f| @floatFromInt(@max(f.width, 1)) else 1;
+            const h: f32 = if (info) |f| @floatFromInt(@max(f.height, 1)) else 1;
+            const k = thumb_side / @min(w, h);
+            _ = ui.image(c, .{ .key = name, .bytes = im.bytes, .max_width = w * k, .max_height = h * k, .radius = 0, .scale = 0.5 });
+            if (box.hovered()) {
+                const x = ui.div(c).absolute().offset(thumb_side - 16, 2).size(14, 14).rounded(7).center().bg(ui.Color.black.alpha(0.62)).control();
+                defer x.end();
+                ui.icon(c, "xmark", .{ .size = 8, .weight = .bold, .color = ui.Color.white.alpha(0.95) });
+                if (x.clicked()) remove = i;
+            }
+        }
+        if (remove) |i| {
+            a.removeAt(i);
+            s.imagesChanged();
+        }
     }
 
     /// Picemon's hits for `needle`, if those are still the words asked for.
@@ -982,3 +1092,17 @@ pub const Nanolight = struct {
         h.hide(h.ctx);
     }
 };
+
+/// `want` is offered in this event (without taking it).
+fn offered(c: *const ui.Context, want: ui.Shortcut) bool {
+    const got = (c.input.shortcut orelse return false).native();
+    const w = want.native();
+    return got.key == w.key and got.cmd == w.cmd and got.ctrl == w.ctrl and got.alt == w.alt and got.shift == w.shift;
+}
+
+/// Backspace in this event, as a key or AppKit's editing command.
+fn backspaced(c: *const ui.Context) bool {
+    if (c.input.key == .backspace) return true;
+    for (c.input.ops) |op| if (op == .command and op.command == .delete_backward) return true;
+    return false;
+}

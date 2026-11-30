@@ -8,6 +8,7 @@ const view = @import("view.zig");
 
 test {
     _ = @import("search.zig");
+    _ = @import("attach.zig");
     _ = @import("calc.zig");
     _ = @import("results.zig");
     _ = @import("suggest.zig");
@@ -57,6 +58,7 @@ pub const Probe = struct {
     warp_accepted: bool = false,
     asked: usize = 0,
     launched: usize = 0,
+    images: usize = 0,
 
     fn open(ctx: *anyopaque, target: []const u8) void {
         const p: *Probe = @ptrCast(@alignCast(ctx));
@@ -72,14 +74,16 @@ pub const Probe = struct {
         open(ctx, task);
         return p.warp_accepted;
     }
-    fn ask(ctx: *anyopaque, question: []const u8) void {
+    fn ask(ctx: *anyopaque, question: []const u8, images: []const []const u8) void {
         const p: *Probe = @ptrCast(@alignCast(ctx));
         p.asked += 1;
+        p.images = images.len;
         open(ctx, question);
     }
-    fn terminal(ctx: *anyopaque, question: []const u8) bool {
+    fn terminal(ctx: *anyopaque, question: []const u8, images: []const []const u8) bool {
         const p: *Probe = @ptrCast(@alignCast(ctx));
         p.launched += 1;
+        p.images = images.len;
         open(ctx, question);
         return true;
     }
@@ -303,6 +307,72 @@ test "Return opens Codex in Warp; Cmd+Return answers in the launcher" {
     try std.testing.expectEqual(@as(usize, 1), probe.asked);
     try std.testing.expectEqualStrings("what time is it", probe.opened[0..probe.opened_len]);
     try std.testing.expect(probe.hidden);
+    try std.testing.expectEqualStrings("", s.query.text());
+}
+
+/// A 1×1 PNG.
+const dot_png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82";
+
+test "dropped images go to Codex: Return hands them off, Backspace and Escape take them away" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot one.png", .data = dot_png });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two.png", .data = dot_png });
+    var root_buf: [1024]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var url_buf: [2][1100]u8 = undefined;
+    const one = try std.fmt.bufPrint(&url_buf[0], "file://{s}/shot%20one.png", .{root});
+    const two = try std.fmt.bufPrint(&url_buf[1], "file://{s}/two.png", .{root});
+
+    var ix: Index = .init(gpa);
+    defer ix.deinit();
+    try ix.add("Safari", "/Applications/Safari.app");
+    var images: @import("attach.zig").Attachments = .{ .gpa = gpa, .io = io };
+    defer images.deinit();
+    var probe: Probe = .{};
+    var s: view.Nanolight = .{ .index = &ix, .images = &images };
+    defer s.query.deinit();
+    s.host = .{ .ctx = &probe, .open = Probe.open, .hide = Probe.hide, .ai = Probe.ask, .terminal_ai = Probe.terminal };
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, view.Nanolight.view), .{ .width = view.width, .height = 480 });
+    defer t.deinit();
+    t.settle(1);
+
+    t.drop(200, 20, &.{ one, two, "file:///tmp/notes.txt" }, "");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 2), images.n);
+    // No words: still Codex's row, ready to send.
+    try std.testing.expectEqual(results.Kind.ai_ask, s.res.rows[0].kind);
+    try std.testing.expectEqual(@as(usize, 1), s.res.n);
+
+    // Backspace in the empty field takes the last one.
+    t.key(.backspace);
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), images.n);
+
+    // Words with an image: Codex's row alone (not Safari).
+    s.query.set("saf");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), s.res.n);
+    try std.testing.expectEqual(results.Kind.ai_ask, s.res.rows[0].kind);
+    press(&t, &.{.{ .command = .insert_newline }});
+    try std.testing.expectEqual(@as(usize, 1), probe.launched);
+    try std.testing.expectEqual(@as(usize, 1), probe.images);
+    try std.testing.expectEqualStrings("saf", probe.opened[0..probe.opened_len]);
+    try std.testing.expectEqual(@as(usize, 0), images.n);
+    // A dropped file is the user's own: never deleted.
+    _ = try tmp.dir.statFile(io, "shot one.png", .{});
+
+    // Escape takes images and words alike.
+    t.drop(200, 20, &.{one}, "");
+    s.query.set("x");
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 1), images.n);
+    _ = t.shortcut(.{ .key = ui.Shortcut.escape });
+    t.settle(1);
+    try std.testing.expectEqual(@as(usize, 0), images.n);
     try std.testing.expectEqualStrings("", s.query.text());
 }
 

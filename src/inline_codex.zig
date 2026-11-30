@@ -4,6 +4,7 @@ const std = @import("std");
 const nanoui = @import("nanoui");
 const Live = @import("main.zig").Live;
 const ai = @import("ai.zig");
+const attach = @import("attach.zig");
 const idle_seconds = 60;
 const setup_seconds = 12;
 
@@ -18,6 +19,10 @@ pub const Session = struct {
     between_questions: bool = false,
     question: [ai.max_question]u8 = undefined,
     question_len: usize = 0,
+    /// Local images sent with the question.
+    images: [attach.max][1024]u8 = undefined,
+    image_lens: [attach.max]usize = @splat(0),
+    image_n: usize = 0,
     gen: u32 = 0,
     submitted: bool = false,
     answer: [ai.max_answer]u8 = undefined,
@@ -64,11 +69,18 @@ pub const Session = struct {
         try s.send(.{ .id = 1, .method = "initialize", .params = .{ .clientInfo = .{ .name = "nanolight", .version = @import("build_options").version } } });
     }
 
-    pub fn ask(s: *Session, question: []const u8, gen: u32) bool {
+    pub fn ask(s: *Session, question: []const u8, images: []const []const u8, gen: u32) bool {
         s.warm();
-        if (s.socket == null or question.len == 0 or question.len > s.question.len) return false;
+        if (s.socket == null or (question.len == 0 and images.len == 0) or question.len > s.question.len) return false;
+        if (images.len > attach.max) return false;
+        for (images) |p| if (p.len > s.images[0].len) return false;
         @memcpy(s.question[0..question.len], question);
         s.question_len = question.len;
+        for (images, 0..) |p, i| {
+            @memcpy(s.images[i][0..p.len], p);
+            s.image_lens[i] = p.len;
+        }
+        s.image_n = images.len;
         s.gen = gen;
         if (s.thread_len > 0) s.submit() catch s.failed("Couldn't start Codex");
         return true;
@@ -85,13 +97,29 @@ pub const Session = struct {
         s.answer_len = 0;
         s.submitted = true;
         s.deadline = s.now() + ai.timeout_s;
-        try s.send(.{ .id = 3, .method = "turn/start", .params = .{ .threadId = s.thread[0..s.thread_len], .input = .{.{ .type = "text", .text = s.question[0..s.question_len] }} } });
+        var input: [1 + attach.max]Input = undefined;
+        const n = s.inputs(&input);
+        try s.send(.{ .id = 3, .method = "turn/start", .params = .{ .threadId = s.thread[0..s.thread_len], .input = input[0..n] } });
+    }
+
+    /// The question's text (when it has words), then each image.
+    fn inputs(s: *const Session, out: *[1 + attach.max]Input) usize {
+        var n: usize = 0;
+        if (s.question_len > 0) {
+            out[n] = .{ .type = "text", .text = s.question[0..s.question_len] };
+            n += 1;
+        }
+        for (0..s.image_n) |i| {
+            out[n] = .{ .type = "localImage", .path = s.images[i][0..s.image_lens[i]] };
+            n += 1;
+        }
+        return n;
     }
 
     fn send(s: *Session, msg: anytype) !void {
         var out: std.Io.Writer.Allocating = .init(s.live().app.gpa);
         defer out.deinit();
-        try std.json.Stringify.value(msg, .{}, &out.writer);
+        try std.json.Stringify.value(msg, .{ .emit_null_optional_fields = false }, &out.writer);
         try s.socket.?.send(s.live().app.io, s.live().app.gpa, .text, out.written());
     }
 
@@ -113,12 +141,18 @@ pub const Session = struct {
     fn failed(s: *Session, message: []const u8) void {
         s.stop();
         const n = s.question_len;
+        const images = s.image_n;
         s.question_len = 0;
+        s.image_n = 0;
         const submitted = s.submitted;
         s.submitted = false;
-        if (n == 0) return;
+        if (n == 0 and images == 0) return;
         // Only fall back before submitting a prompt. Never replay a turn.
-        if (!submitted) return s.live().aiAskExec(s.question[0..n]);
+        if (!submitted) {
+            var paths: [attach.max][]const u8 = undefined;
+            for (0..images) |i| paths[i] = s.images[i][0..s.image_lens[i]];
+            return s.live().aiAskExec(s.question[0..n], paths[0..images]);
+        }
         s.finish(false, message);
     }
 
@@ -194,6 +228,7 @@ pub const Session = struct {
             s.submitted = false;
             s.turn_len = 0;
             s.question_len = 0;
+            s.image_n = 0;
             const turn = field(params, "turn");
             if (!std.mem.eql(u8, string(turn, "status"), "completed")) {
                 const reason = string(field(turn, "error"), "message");
@@ -208,6 +243,21 @@ pub const Session = struct {
         }
     }
 };
+
+/// One `UserInput` of `turn/start`: text, or a local image's path.
+const Input = struct {
+    type: []const u8,
+    text: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+};
+
+test "a turn's input: the words, then each image by path" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const input = [_]Input{ .{ .type = "text", .text = "what is this" }, .{ .type = "localImage", .path = "/tmp/a.png" } };
+    try std.json.Stringify.value(input, .{ .emit_null_optional_fields = false }, &out.writer);
+    try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"what is this\"},{\"type\":\"localImage\",\"path\":\"/tmp/a.png\"}]", out.written());
+}
 
 fn field(v: std.json.Value, name: []const u8) std.json.Value {
     return if (v == .object) v.object.get(name) orelse .null else .null;
