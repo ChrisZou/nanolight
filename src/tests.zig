@@ -170,6 +170,32 @@ test "clipboard mode opts in, filters locally, pins, deletes and selects origina
     try t.expect(probe.closed);
 }
 
+test "⌘⇧C in the launcher opens clipboard history without typing" {
+    const t = std.testing;
+    var ix: Index = .init(t.allocator);
+    defer ix.deinit();
+    var store: @import("clipboard_store.zig").Store = .init(t.allocator);
+    defer store.deinit();
+    _ = try store.add(.text, "Copied earlier", 100);
+    var s: view.Nanolight = .{ .index = &ix };
+    defer s.query.deinit();
+    defer s.clip.query.deinit();
+    s.clip.store = &store;
+    s.clip.enabled = true;
+    var tester: ui.Tester = undefined;
+    try tester.init(t.allocator, .init(&s, view.Nanolight.view), .{ .width = view.width, .height = view.max_height });
+    defer tester.deinit();
+    tester.settle(1);
+    // Plain ⌘C is left to the field's copy.
+    try t.expect(!tester.shortcut(.{ .key = 'c', .cmd = true }));
+    try t.expect(!s.clip_mode);
+    try t.expect(tester.shortcut(.{ .key = 'c', .cmd = true, .shift = true }));
+    tester.settle(1);
+    try t.expect(s.clip_mode);
+    try t.expectEqualStrings("", s.query.text());
+    try t.expect(tester.hasText("Copied earlier"));
+}
+
 test "clipboard keyboard navigation reaches history below the fold and clamps after pruning" {
     const t = std.testing;
     var ix: Index = .init(t.allocator);

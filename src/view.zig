@@ -340,6 +340,8 @@ pub const Nanolight = struct {
         }
         // ⌘,: Settings, as on the Mac. The comma never reaches the field.
         if (c.shortcut(.{ .key = ',', .cmd = true })) return s.openSettings();
+        // ⌘⇧C: clipboard history, as `clip` does. Plain ⌘C still copies.
+        if (c.shortcut(.{ .key = 'c', .cmd = true, .shift = true })) return s.openClipboard();
         if (s.images) |a| {
             // ⌘V of an image attaches it; text still goes to the field.
             if (offered(c, .{ .key = 'v', .cmd = true })) if (s.host) |h| if (h.paste_image) |paste| {
