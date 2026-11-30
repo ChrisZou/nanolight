@@ -351,8 +351,8 @@ pub const Live = struct {
         @import("warp.zig").openCodex(l.app.gpa, l.app.io, l.home, question) catch |err| {
             l.s.note = switch (err) {
                 error.CodexNotFound => "Codex not found",
-                error.WarpNotFound => "Warp Scripting not found",
-                else => "Couldn’t open Codex in Warp Scripting",
+                error.WarpNotFound => "Warp not found",
+                else => "Couldn’t open Codex in Warp",
             };
             return false;
         };

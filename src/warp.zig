@@ -126,11 +126,11 @@ fn openTab(arena: std.mem.Allocator, io: std.Io, app: []const u8, url: []const u
     }
 }
 
-/// Run the interactive CLI in a real terminal. Warp sees only the generated
+/// Run the interactive CLI in a stable Warp terminal tab. Warp sees only the generated
 /// script name in its command template; the prompt is a single literal argv.
 pub fn openCodex(gpa: std.mem.Allocator, io: std.Io, home: []const u8, question: []const u8) !void {
     if (question.len == 0 or std.mem.indexOfScalar(u8, question, 0) != null) return error.BadTask;
-    std.Io.Dir.accessAbsolute(io, scripting.executable, .{}) catch return error.WarpNotFound;
+    std.Io.Dir.accessAbsolute(io, stable.executable, .{}) catch return error.WarpNotFound;
     var codex_buf: [512]u8 = undefined;
     const codex = @import("ai.zig").findCodex(io, &codex_buf, home);
     if (codex.len == 0) return error.CodexNotFound;
@@ -141,7 +141,7 @@ pub fn openCodex(gpa: std.mem.Allocator, io: std.Io, home: []const u8, question:
     io.random(&nonce);
     const name = try std.fmt.allocPrint(arena, "nanolight_codex_{x}", .{&nonce});
     const script_path = try std.fmt.allocPrint(arena, "/tmp/{s}.sh", .{name});
-    const config_dir = try std.fs.path.join(arena, &.{ home, scripting.config_dir });
+    const config_dir = try std.fs.path.join(arena, &.{ home, stable.config_dir });
     const filename = try std.fmt.allocPrint(arena, "{s}.toml", .{name});
     const config_path = try std.fs.path.join(arena, &.{ config_dir, filename });
     const dir = try std.fmt.allocPrint(arena, "{s}" ++ workdir, .{home});
@@ -167,8 +167,8 @@ pub fn openCodex(gpa: std.mem.Allocator, io: std.Io, home: []const u8, question:
     errdefer cwd.deleteFile(io, script_path) catch {};
     try writePrivate(io, config_path, config_text.written());
     errdefer cwd.deleteFile(io, config_path) catch {};
-    const url = try std.fmt.allocPrint(arena, "warposs://tab_config/{s}", .{name});
-    try openTab(arena, io, scripting.app, url);
+    const url = try std.fmt.allocPrint(arena, "warp://tab_config/{s}", .{name});
+    try openTab(arena, io, stable.app, url);
 }
 
 fn shellArg(w: *std.Io.Writer, arg: []const u8) !void {
