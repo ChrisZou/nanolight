@@ -976,10 +976,14 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 
 pub fn main(init: std.process.Init) !void {
     // `nanolight --toggle`: the running copy's panel (Wayland's shortcut);
-    // `--version`: what the updater asks a downloaded copy.
+    // `--version`: what the updater asks a downloaded copy;
+    // `--login` / `--login=on` / `--login=off`: the login item, then exit.
     var arena: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena.deinit();
-    for (try init.minimal.args.toSlice(arena.allocator())) |arg| {
+    const args = try init.minimal.args.toSlice(arena.allocator());
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (std.mem.eql(u8, arg, "--version")) {
             var out: [64]u8 = undefined;
             var w = std.Io.File.stdout().writer(init.io, &out);
@@ -989,6 +993,21 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--toggle")) {
             if (single.send(.toggle)) return;
             break;
+        }
+        const next = if (i + 1 < args.len) args[i + 1] else null;
+        const flag, const skip = @import("login.zig").parseFlag(arg, next);
+        if (flag != .none) {
+            i += skip;
+            const set: ?bool = switch (flag) {
+                .on => true,
+                .off => false,
+                else => null,
+            };
+            const on = @import("login.zig").login(set);
+            var out: [32]u8 = undefined;
+            var w = std.Io.File.stdout().writer(init.io, &out);
+            try w.interface.print("{s}\n", .{if (on) "on" else "off"});
+            return w.interface.flush();
         }
     }
     // Linux: GTK 3, where a window can be put somewhere (GTK 4 lets only

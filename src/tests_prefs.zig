@@ -101,3 +101,27 @@ test "Settings hides the menu bar icon and sends searches out (issues #8, #10)" 
     try std.testing.expect(quit.y + quit.h <= settings_view.height);
     try std.testing.expect(settings_view.height <= view.max_height);
 }
+
+test "Settings Open at Login talks to the host" {
+    const gpa = std.testing.allocator;
+    var ix: Index = .init(gpa);
+    defer ix.deinit();
+    var prefs: tests.Prefs = .{};
+    prefs.init();
+    var s: view.Nanolight = .{ .index = &ix };
+    defer s.query.deinit();
+    s.host = prefs.host();
+    s.openSettings();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, view.Nanolight.view), .{ .width = view.width, .height = view.max_height, .dark = true });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("Open at Login"));
+    try std.testing.expect(!prefs.login_on and !s.settings_ui.login);
+    try t.clickText("Open at Login");
+    t.settle(1);
+    try std.testing.expect(prefs.login_on and s.settings_ui.login);
+    try t.clickText("Open at Login");
+    t.settle(1);
+    try std.testing.expect(!prefs.login_on and !s.settings_ui.login);
+}

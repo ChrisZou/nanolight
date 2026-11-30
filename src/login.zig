@@ -85,3 +85,37 @@ const Linux = struct {
         return true;
     }
 };
+
+/// `--login`, `--login=on` / `--login=off`, or `--login on` / `off`.
+pub const Flag = enum { none, status, on, off };
+
+/// How many following arguments this flag consumed (0 or 1).
+pub fn parseFlag(arg: []const u8, next: ?[]const u8) struct { Flag, usize } {
+    if (std.mem.eql(u8, arg, "--login=on")) return .{ .on, 0 };
+    if (std.mem.eql(u8, arg, "--login=off")) return .{ .off, 0 };
+    if (std.mem.eql(u8, arg, "--login=status")) return .{ .status, 0 };
+    if (std.mem.eql(u8, arg, "--login")) {
+        if (next) |n| {
+            if (std.mem.eql(u8, n, "on")) return .{ .on, 1 };
+            if (std.mem.eql(u8, n, "off")) return .{ .off, 1 };
+            if (std.mem.eql(u8, n, "status")) return .{ .status, 1 };
+        }
+        return .{ .status, 0 };
+    }
+    return .{ .none, 0 };
+}
+
+test "login flag parses on, off, and status" {
+    try std.testing.expectEqual(Flag.none, parseFlag("--version", null)[0]);
+    try std.testing.expectEqual(Flag.status, parseFlag("--login", null)[0]);
+    try std.testing.expectEqual(@as(usize, 0), parseFlag("--login", null)[1]);
+    try std.testing.expectEqual(Flag.status, parseFlag("--login", "status")[0]);
+    try std.testing.expectEqual(@as(usize, 1), parseFlag("--login", "status")[1]);
+    try std.testing.expectEqual(Flag.status, parseFlag("--login=status", "on")[0]);
+    try std.testing.expectEqual(Flag.on, parseFlag("--login", "on")[0]);
+    try std.testing.expectEqual(@as(usize, 1), parseFlag("--login", "on")[1]);
+    try std.testing.expectEqual(Flag.off, parseFlag("--login", "off")[0]);
+    try std.testing.expectEqual(Flag.on, parseFlag("--login=on", null)[0]);
+    try std.testing.expectEqual(Flag.off, parseFlag("--login=off", null)[0]);
+    try std.testing.expectEqual(@as(usize, 0), parseFlag("--login=on", "off")[1]);
+}
