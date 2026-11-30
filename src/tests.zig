@@ -705,7 +705,6 @@ test "reload and quit are launcher commands" {
     defer s.query.deinit();
     s.query.set("reload");
     s.rebuild();
-    try std.testing.expectEqual(@as(usize, 1), s.res.n);
     try std.testing.expectEqual(results.Kind.restart, s.res.rows[0].kind);
     s.query.set("restart");
     s.rebuild();
@@ -716,6 +715,12 @@ test "reload and quit are launcher commands" {
     s.query.set("重启");
     s.rebuild();
     try std.testing.expectEqual(results.Kind.restart, s.res.rows[0].kind);
+    // A prefix that also begins an app lists the app first.
+    try ix.add("rednote", "/Applications/rednote.app");
+    s.query.set("re");
+    s.rebuild();
+    try std.testing.expectEqual(results.Kind.app, s.res.rows[0].kind);
+    try std.testing.expectEqual(results.Kind.restart, s.res.rows[1].kind);
     s.query.set("quit");
     s.rebuild();
     try std.testing.expectEqual(results.Kind.quit, s.res.rows[0].kind);

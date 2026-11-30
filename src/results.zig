@@ -1,7 +1,7 @@
 //! What the panel lists for a query, in order: the answer when it is math,
 //! matching macOS settings panes and apps (nothing, with no query), then Ask Codex
-//! for exactly what is typed. Built-in commands (`reload` / `quit` / `pm `,
-//! and their aliases) list only themselves. Prefix modes (`img` / `f` /
+//! for exactly what is typed. `reload` / `quit` lead when typed in full and
+//! follow the apps when only begun; `pm ` lists only itself. Prefix modes (`img` / `f` /
 //! `ai`) keep their own lists. With no app or answer, Return asks Codex.
 const std = @import("std");
 const search = @import("search.zig");
@@ -168,16 +168,13 @@ pub const Results = struct {
             r.push(.{ .kind = .clipboard });
             return;
         }
-        // Built-in commands: exact, Chinese aliases, or short prefixes
-        // (`re` / `qui`) so they stay discoverable without Ask Codex covering them.
-        if (matchesRestart(query)) {
-            r.push(.{ .kind = .restart });
-            return;
-        }
-        if (matchesQuit(query)) {
-            r.push(.{ .kind = .quit });
-            return;
-        }
+        // Built-in commands: typed in full (or a Chinese alias) they lead;
+        // a short prefix (`re` / `qui`) lists them after the apps, so
+        // `re` still finds rednote.
+        const command: ?Kind = if (matchesRestart(query)) .restart else if (matchesQuit(query)) .quit else null;
+        const command_first = command != null and isFullCommand(query);
+        if (command_first) r.push(.{ .kind = command.? });
+        const reserved = @as(usize, handoffs) + @intFromBool(command != null and !command_first);
         // Nothing typed, nothing listed: the panel is its field alone.
         if (query.len == 0) return;
         if (calc.eval(query)) |v| {
@@ -191,18 +188,19 @@ pub const Results = struct {
         // One row per pane, regardless of how many aliases match. Reserve
         // Ask Codex's slot; settings hits precede apps for direct navigation.
         if (mac) for (system_settings.panes, 0..) |pane, i| {
-            if (r.n >= max_rows - handoffs) break;
+            if (r.n >= max_rows - reserved) break;
             if (pane.matches(query)) r.push(.{ .kind = .system_pane, .pane = @intCast(i) });
         };
         var ranked: [max_apps]search.Ranked = undefined;
         const n = search.rank(query, names, aliases, boost, &ranked);
         for (ranked[0..n]) |x| {
-            if (r.n >= max_rows - handoffs) break;
+            if (r.n >= max_rows - reserved) break;
             r.push(.{ .kind = .app, .app = x.index, .match = x.match });
         }
         // "settings" / "preferences": Nanolight's own screen, right under
         // the apps: Return still opens System Settings, a key away from this.
         if (isSettings(query)) r.push(.{ .kind = .settings });
+        if (command != null and !command_first) r.push(.{ .kind = command.? });
         if (r.n > 0 and r.rows[0].kind == .calc) return;
         _ = web;
         _ = handoffs;
@@ -317,6 +315,14 @@ fn matchesRestart(query: []const u8) bool {
     return startsWithIgnoreCase("reload", query) or startsWithIgnoreCase("restart", query);
 }
 
+/// The command spelled out (`reload`, `restart`, `quit`) or a Chinese alias,
+/// rather than only begun.
+fn isFullCommand(query: []const u8) bool {
+    for ([_][]const u8{ "reload", "restart", "quit" }) |w| if (std.ascii.eqlIgnoreCase(query, w)) return true;
+    for ([_][]const u8{ "重启", "重新启动", "重载", "退出", "关掉" }) |w| if (std.mem.eql(u8, query, w)) return true;
+    return false;
+}
+
 /// `quit`, Chinese aliases, or a 2+ char prefix of `quit`.
 fn matchesQuit(query: []const u8) bool {
     if (std.mem.eql(u8, query, "退出") or std.mem.eql(u8, query, "关掉")) return true;
@@ -363,7 +369,6 @@ test "reload, restart and quit are built-in commands" {
     const names = [_][]const u8{"Safari"};
     var r: Results = .{};
     r.build("reload", &names, &.{}, &.{}, &.{}, &.{});
-    try t.expectEqual(@as(usize, 1), r.n);
     try t.expectEqual(Kind.restart, r.rows[0].kind);
     try t.expectEqualStrings("Restart Nanolight", Kind.restart.action());
     r.build("Restart", &names, &.{}, &.{}, &.{}, &.{});
@@ -371,23 +376,49 @@ test "reload, restart and quit are built-in commands" {
     r.build("quit", &names, &.{}, &.{}, &.{}, &.{});
     try t.expectEqual(Kind.quit, r.rows[0].kind);
     try t.expectEqualStrings("Quit Nanolight", Kind.quit.action());
-    // Prefixes and Chinese aliases: only the command row (no Ask Codex).
+    // Prefixes and Chinese aliases still list the command.
     for ([_][]const u8{ "re", "rel", "rest", "  re  ", "重启", "重新启动", "重载" }) |q| {
         r.build(q, &names, &.{}, &.{}, &.{}, &.{});
-        try t.expectEqual(@as(usize, 1), r.n);
-        try t.expectEqual(Kind.restart, r.rows[0].kind);
+        try t.expect(has(&r, .restart));
     }
     for ([_][]const u8{ "qu", "qui", "退出", "关掉" }) |q| {
         r.build(q, &names, &.{}, &.{}, &.{}, &.{});
-        try t.expectEqual(@as(usize, 1), r.n);
-        try t.expectEqual(Kind.quit, r.rows[0].kind);
+        try t.expect(has(&r, .quit));
     }
     // Too short / unrelated stays a normal query.
     r.build("r", &names, &.{}, &.{}, &.{}, &.{});
     try t.expect(r.n > 1);
-    try t.expect(r.rows[0].kind != Kind.restart);
+    try t.expect(!has(&r, .restart));
     r.build("q", &names, &.{}, &.{}, &.{}, &.{});
-    try t.expect(r.rows[0].kind != Kind.quit);
+    try t.expect(!has(&r, .quit));
+}
+
+test "a command prefix lists matching apps first, the full word leads" {
+    const t = std.testing;
+    const names = [_][]const u8{ "rednote", "Reminders", "Preview", "QuickTime Player" };
+    var r: Results = .{};
+    r.build("re", &names, &.{}, &.{}, &.{}, &.{});
+    try t.expectEqual(Kind.app, r.rows[0].kind);
+    try t.expectEqualStrings("rednote", names[r.rows[0].app]);
+    try t.expect(has(&r, .restart));
+    try t.expectEqual(Kind.ai_ask, r.rows[r.n - 1].kind);
+    try t.expectEqual(Kind.restart, r.rows[r.n - 2].kind);
+    r.build("qui", &names, &.{}, &.{}, &.{}, &.{});
+    try t.expectEqual(Kind.app, r.rows[0].kind);
+    try t.expect(has(&r, .quit));
+    r.build("restart", &names, &.{}, &.{}, &.{}, &.{});
+    try t.expectEqual(Kind.restart, r.rows[0].kind);
+    // With the apps filling every slot, the command still has a row.
+    const many = [_][]const u8{ "rea", "reb", "rec", "red", "ree", "ref", "reg", "reh" };
+    r.build("re", &many, &.{}, &.{}, &.{}, &.{});
+    try t.expectEqual(@as(usize, max_rows), r.n);
+    try t.expect(has(&r, .restart));
+    try t.expectEqual(Kind.ai_ask, r.rows[r.n - 1].kind);
+}
+
+fn has(r: *const Results, kind: Kind) bool {
+    for (r.slice()) |row| if (row.kind == kind) return true;
+    return false;
 }
 
 test "clip and cb open clipboard history" {
