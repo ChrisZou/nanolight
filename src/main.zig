@@ -102,7 +102,6 @@ pub const Live = struct {
     home: []const u8 = "",
     ai_job: ?*AiJob = null,
     inline_codex: if (mac) @import("inline_codex.zig").Session else void = if (mac) .{} else {},
-    warp_job: ?*WarpJob = null,
     /// Picemon and FSearch, searched off the main thread (lookup.zig).
     pic_lookup: ?PicLookup = null,
     file_lookup: ?FileLookup = null,
@@ -121,7 +120,7 @@ pub const Live = struct {
     fn host(l: *Live) view.Host {
         const bind = @import("settings_bind.zig");
         bind.box.ctx = l;
-        return .{ .ctx = l, .open = open, .hide = hide, .resize = resize, .suggest = ask, .preview = if (mac) showPage else null, .settings = &bind.box, .pic = picSearch, .file = fileSearch, .ai = aiAsk, .prepare_ai = if (mac) prepareAi else null, .terminal_ai = if (mac) terminalAi else null, .paste_image = if (mac) pasteImage else null, .recenter = recenter, .restart = restartSelf, .quit = quitSelf, .pm = pmSend, .warp = warpRun };
+        return .{ .ctx = l, .open = open, .hide = hide, .resize = resize, .suggest = ask, .preview = if (mac) showPage else null, .settings = &bind.box, .pic = picSearch, .file = fileSearch, .ai = aiAsk, .prepare_ai = if (mac) prepareAi else null, .terminal_ai = if (mac) terminalAi else null, .paste_image = if (mac) pasteImage else null, .recenter = recenter, .restart = restartSelf, .quit = quitSelf, .pm = pmSend };
     }
 
     fn open(ctx: *anyopaque, target: []const u8) void {
@@ -191,33 +190,6 @@ pub const Live = struct {
                 }
             }.f),
         }
-    }
-
-    /// Opens a native Warp Agent tab, then pastes on the main thread.
-    fn warpRun(ctx: *anyopaque, task: []const u8) bool {
-        const l: *Live = @ptrCast(@alignCast(ctx));
-        if (!mac or l.warp_job != null or l.paste_waiting) return false;
-        const normalized = @import("warp.zig").normalizeTask(l.app.gpa, task) catch return false;
-        defer l.app.gpa.free(normalized);
-        // Request Nanolight's existing Accessibility permission only when used.
-        // Keep the launcher task intact if permission has not been granted.
-        if (!paste.trusted(true)) return false;
-        const job = l.app.gpa.create(WarpJob) catch return false;
-        job.* = .{ .live = l, .len = normalized.len, .clipboard_count = nanoui.clipboard.changeCount(), .activity = paste.Activity.capture() };
-        @memcpy(job.task[0..normalized.len], normalized);
-        const uuid = objc.msg(objc.Object, objc.class("NSUUID"), "UUID", .{});
-        const unique = objc.fromNSString(objc.msg(objc.Object, uuid, "UUIDString", .{}));
-        const title = std.fmt.bufPrint(&job.title, "Nanolight · {s}", .{unique[0..13]}) catch unreachable;
-        job.title_len = title.len;
-        l.warp_job = job;
-        const thread = std.Thread.spawn(.{}, warpWorker, .{job}) catch {
-            l.warp_job = null;
-            l.app.gpa.destroy(job);
-            return false;
-        };
-        job.thread = thread;
-        nanoui.App.after(100, l, warpPoll);
-        return true;
     }
 
     fn sent(l: *Live, bot: @import("pm.zig").Bot, r: nanoui.http.Response) void {
@@ -661,7 +633,6 @@ pub const Live = struct {
     fn show(l: *Live) void {
         const w = l.window orelse return;
         l.paste_waiting = false;
-        if (l.warp_job) |job| job.cancelled = true;
         l.paste_target.remember();
         // Freed a key in System Settings, quit a launcher: look again.
         if (l.o.active) l.o.refresh();
@@ -787,109 +758,6 @@ pub const Live = struct {
         }.f);
     }
 };
-
-/// Opening runs off-thread; focus checks and paste stay on AppKit's thread.
-const WarpJob = struct {
-    live: *Live,
-    task: [@import("warp.zig").max_body]u8 = undefined,
-    len: usize,
-    title: [64]u8 = undefined,
-    title_len: usize = 0,
-    clipboard_count: isize,
-    activity: paste.Activity,
-    target: paste.Target = .{},
-    edition: @import("warp.zig").Edition = undefined,
-    attempts: u8 = 0,
-    matched: u8 = 0,
-    pasted: bool = false,
-    cancelled: bool = false,
-    thread: ?std.Thread = null,
-    failed: bool = false,
-    done: std.atomic.Value(bool) = .init(false),
-};
-
-fn warpWorker(job: *WarpJob) void {
-    const l = job.live;
-    defer job.done.store(true, .release);
-    job.edition = @import("warp.zig").run(l.app.gpa, l.app.io, l.home, job.title[0..job.title_len]) catch |err| {
-        job.failed = true;
-        std.log.warn("nanolight: Warp handoff failed: {s}", .{@errorName(err)});
-        return;
-    };
-}
-
-fn warpFinish(l: *Live, failed: bool) void {
-    const job = l.warp_job orelse return;
-    if (job.thread) |thread| thread.join();
-    job.target.deinit();
-    // Keep a failed task available for retry without replacing a newer query.
-    if (failed and l.s.query.text().len == 0) {
-        var text: [@import("warp.zig").max_body + 3]u8 = undefined;
-        const query = std.fmt.bufPrint(&text, "wp {s}", .{job.task[0..job.len]}) catch "";
-        l.s.query.set(query);
-        l.s.rebuild();
-        if (l.window) |w| w.redraw();
-    }
-    l.warp_job = null;
-    l.app.gpa.destroy(job);
-}
-
-fn warpPoll(ctx: ?*anyopaque) callconv(.c) void {
-    const l: *Live = @ptrCast(@alignCast(ctx.?));
-    const job = l.warp_job orelse return;
-    if (!job.done.load(.acquire)) return nanoui.App.after(100, l, warpPoll);
-    if (job.thread) |thread| {
-        thread.join();
-        job.thread = null;
-    }
-    if (job.failed) return warpFinish(l, true);
-    // A new copy or reopening the launcher cancels this handoff permanently.
-    if (job.cancelled or !job.activity.unchanged() or nanoui.clipboard.changeCount() != job.clipboard_count or
-        (if (l.window) |w| w.isVisible() else false)) return warpFinish(l, true);
-    job.attempts += 1;
-    if (job.attempts >= 120) {
-        std.log.warn("nanolight: Warp Agent did not become ready for paste", .{});
-        return warpFinish(l, true);
-    }
-    if (job.target.app == null) {
-        _ = job.target.rememberBundle(job.edition.bundle_id, job.edition.app);
-    }
-    const title = job.title[0..job.title_len];
-    if (job.pasted) {
-        if (!job.target.windowMatches(title)) return warpFinish(l, true);
-        if (!job.target.hasWarpPrompt(job.task[0..job.len]))
-            return nanoui.App.after(100, l, warpPoll);
-        if (!job.activity.unchanged() or nanoui.clipboard.changeCount() != job.clipboard_count)
-            return warpFinish(l, true);
-        job.target.submit() catch return warpFinish(l, true);
-        return warpFinish(l, false);
-    }
-    if (job.target.windowMatches(title)) {
-        job.matched += 1;
-        // Allow the newly focused Agent to finish creating its input. The title
-        // must remain exact; no blind paste into a previously active session.
-        if (job.attempts >= 10 and job.matched >= 3) {
-            const pb = objc.msg(objc.Object, objc.class("NSPasteboard"), "generalPasteboard", .{});
-            if (objc.msg(objc.NSInteger, pb, "changeCount", .{}) != job.clipboard_count)
-                return warpFinish(l, true);
-            _ = objc.msg(objc.NSInteger, pb, "clearContents", .{});
-            _ = objc.msg(objc.BOOL, pb, "setString:forType:", .{ objc.nsString(""), objc.nsString("org.nspasteboard.TransientType") });
-            if (!objc.msg(objc.BOOL, pb, "setString:forType:", .{ objc.nsString(job.task[0..job.len]), objc.nsString("public.utf8-plain-text") }))
-                return warpFinish(l, true);
-            const own_count = nanoui.clipboard.changeCount();
-            // Recheck after touching the pasteboard, immediately before the
-            // process-addressed Cmd+V. Post the paste only once.
-            if (!job.target.windowMatches(job.title[0..job.title_len]) or !job.activity.unchanged() or nanoui.clipboard.changeCount() != own_count)
-                return warpFinish(l, true);
-            job.target.send() catch return warpFinish(l, true);
-            job.pasted = true;
-            job.clipboard_count = own_count;
-        }
-    } else if (job.matched != 0) {
-        return warpFinish(l, true);
-    }
-    nanoui.App.after(100, l, warpPoll);
-}
 
 /// A Codex one-shot in flight.
 const AiJob = struct {
@@ -1045,11 +913,6 @@ pub fn main(init: std.process.Init) !void {
     var clips: clipboard.Capture = .{ .store = .init(init.gpa), .io = init.io, .home = init.environ_map.get("HOME") };
     defer clips.deinit();
     var live: Live = .{ .app = app, .s = &s, .o = &o, .kv = kv, .clipboard = &clips, .choice = shortcut.load(kv, init.gpa), .home = init.environ_map.get("HOME") orelse "" };
-    defer if (live.warp_job) |job| {
-        if (job.thread) |thread| thread.join();
-        job.target.deinit();
-        app.gpa.destroy(job);
-    };
     defer if (mac) live.inline_codex.stop();
     const images_dir = try std.fmt.allocPrint(init.gpa, "{s}/nanolight-images", .{std.mem.trimEnd(u8, init.environ_map.get("TMPDIR") orelse "/tmp", "/")});
     defer init.gpa.free(images_dir);

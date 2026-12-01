@@ -18,7 +18,6 @@ Apps, math, files, images, clipboard history and Ask Codex: one keystroke away. 
 - **Files via FSearch**: type `f `, `find `, or `file ` plus a name. Uses the installed [`fsearch`](https://github.com/noahdunnagan/fsearch) CLI/daemon (`~/.local/bin/fsearch`); Return opens the path.
 - **Ask Codex**: On macOS, Return on Ask Codex opens the prompt in an interactive Codex session in a new Warp terminal tab; ⌘↩ shows the answer in the launcher instead. Paste (⌘V) or drop images onto the panel to send them along; Backspace in an empty field removes the last one.
 - **Web search**: press ⇧↩ in the main field to search Google for the text you typed in your default browser.
-- **Warp agent**: type `wp ` plus a task and press Return in Nanolight to send it in a new native Warp Agent conversation. Nanolight uses Warp Scripting when installed and otherwise opens the standard Warp app. Uses Warp's selected model and `~/code/ai/warp`. Allow Nanolight in macOS **Privacy & Security → Accessibility** for automatic paste; Warp Scripting is not required. The task remains on the clipboard. Typing, clicking, copying other content, or reopening Nanolight before submission cancels the handoff and preserves the task for retry.
 - **⌘1–⌘9** run a row at once; ↑ ↓ and ⌃N ⌃P move.
 - Lives in the menu bar: no Dock icon, and nothing drawn while it's idle.
 - **Restart or quit from the panel**: type `reload` / `restart` / `re`…, Chinese `重启` / `重载`, or `quit` / `退出` / `关掉`, then Return.
